@@ -82,6 +82,32 @@ class TestLiveTranslator:
         mock_stt.assert_called_once_with(model_size=expected_model, language=source_lang)
         assert any(e["type"] == "status" and e["msg"] == "warmup_complete" for e in events)
 
+    @pytest.mark.parametrize(
+        ("target_lang", "expected_tts_lang"),
+        [
+            ("en", "eng"),
+            ("es", "spa"),
+            ("it", "ita"),
+            ("pt", "por"),
+            (" ES ", "spa"),
+            ("spa", "spa"),
+        ],
+    )
+    def test_init_resolves_target_language_for_mms_tts(self, target_lang, expected_tts_lang):
+        with (
+            patch.object(orchestrator, "StreamingAudioCapture"),
+            patch.object(orchestrator, "WhisperSTT") as mock_stt,
+            patch.object(orchestrator, "HelsinkiMT"),
+            patch.object(orchestrator, "MMSTTS") as mock_tts,
+        ):
+            mock_stt.return_value.model.transcribe.return_value = ([], None)
+            orchestrator.LiveTranslator(
+                source_lang="en",
+                target_lang=target_lang,
+            )
+
+        mock_tts.assert_called_once_with(lang=expected_tts_lang)
+
     def test_process_stt_processes_final_speech_chunk_before_finalize(self):
         translator = _build_translator_stub(orchestrator)
         call_order = []

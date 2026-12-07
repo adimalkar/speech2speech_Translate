@@ -16,7 +16,7 @@ from src.audio.capture import StreamingAudioCapture
 from src.mt.helsinki_mt import HelsinkiMT
 from src.pipeline.message import PipelineMessage
 from src.stt.whisper_stt import WhisperSTT
-from src.tts.mms_tts import MMSTTS
+from src.tts.mms_tts import MMSTTS, resolve_mms_language
 from src.utils.logger import logger
 
 
@@ -54,8 +54,7 @@ class LiveTranslator:
         self.mt = HelsinkiMT(source_lang=source_lang, target_lang=target_lang)
         
         # 4. Text-to-Speech
-        lang_map = {"en": "eng", "es": "spa", "fr": "fra", "de": "deu"}
-        tts_lang = lang_map.get(target_lang, "eng")
+        tts_lang = resolve_mms_language(target_lang)
         self.tts = MMSTTS(lang=tts_lang)
         
         self.text_queue = queue.Queue()
