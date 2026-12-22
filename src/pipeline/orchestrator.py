@@ -13,7 +13,7 @@ import sounddevice as sd
 
 from config.config import audio_config
 from src.audio.capture import StreamingAudioCapture
-from src.mt.helsinki_mt import HelsinkiMT
+from src.mt.helsinki_mt import HelsinkiMT, normalize_mt_language
 from src.pipeline.message import PipelineMessage
 from src.stt.whisper_stt import WhisperSTT
 from src.tts.mms_tts import MMSTTS, resolve_mms_language
@@ -29,6 +29,8 @@ class LiveTranslator:
         device_index: int | None = None,
         mic_sample_rate: int | None = None,
     ):
+        source_lang = normalize_mt_language(source_lang, "source_lang")
+        target_lang = normalize_mt_language(target_lang, "target_lang")
         logger.info(f"Initializing Pipeline ({source_lang} -> {target_lang})...")
         self.event_sink = event_sink
         
