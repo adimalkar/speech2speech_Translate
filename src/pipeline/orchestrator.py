@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import math
 import queue
 import threading
 import time
@@ -18,6 +20,17 @@ from src.pipeline.message import PipelineMessage
 from src.stt.whisper_stt import WhisperSTT
 from src.tts.mms_tts import MMSTTS, resolve_mms_language
 from src.utils.logger import logger
+
+
+def _drain_queue(target_queue: Any) -> None:
+    """Discard any queued items without blocking."""
+    if not isinstance(target_queue, queue.Queue):
+        return
+    while True:
+        try:
+            target_queue.get_nowait()
+        except queue.Empty:
+            break
 
 
 class LiveTranslator:
@@ -59,15 +72,41 @@ class LiveTranslator:
         tts_lang = resolve_mms_language(target_lang)
         self.tts = MMSTTS(lang=tts_lang)
         
-        self.text_queue = queue.Queue()
-        self.translation_queue = queue.Queue()
-        self.audio_output_queue = queue.Queue()
+        self.text_queue: queue.Queue[PipelineMessage] = queue.Queue()
+        self.translation_queue: queue.Queue[PipelineMessage] = queue.Queue()
+        self.audio_output_queue: queue.Queue[PipelineMessage] = queue.Queue()
         
         self.stop_event = threading.Event()
-        self.threads = []
+        self.threads: list[threading.Thread] = []
+        self._lifecycle_lock = threading.Lock()
         
         self._warmup_models()
-        self._emit("status", msg="warmup_complete", source_lang=source_lang, target_lang=target_lang)
+        self._emit(
+            "status",
+            msg="warmup_complete",
+            source_lang=source_lang,
+            target_lang=target_lang,
+        )
+
+    def _get_sample_rate(self) -> int:
+        get_sr = getattr(self.tts, "get_sample_rate", None)
+        if not callable(get_sr):
+            return 16000
+        sample_rate = get_sr()
+        if (
+            isinstance(sample_rate, (int, float))
+            and not isinstance(sample_rate, bool)
+            and math.isfinite(sample_rate)
+            and sample_rate > 0
+        ):
+            return int(sample_rate)
+        return 16000
+
+    def _safe_stop_playback(self) -> None:
+        try:
+            sd.stop()
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"Playback stop error: {e}")
 
     def _emit(self, event_type: str, **payload):
         if self.event_sink:
@@ -88,27 +127,52 @@ class LiveTranslator:
             logger.warning(f"Warmup warning: {e}")
 
     def start(self):
-        self.stop_event.clear()
-        self.capture.start()
-        
-        self.threads = [
-            threading.Thread(target=self.process_stt, name="STT_Worker"),
-            threading.Thread(target=self.process_mt, name="MT_Worker"),
-            threading.Thread(target=self.process_tts, name="TTS_Worker"),
-            threading.Thread(target=self.process_output, name="Output_Worker")
-        ]
-        
-        for t in self.threads:
-            t.start()
-            
+        lock = getattr(self, "_lifecycle_lock", None) or contextlib.nullcontext()
+        with lock:
+            if any(t.is_alive() for t in self.threads):
+                return
+            self.stop_event.clear()
+            self.capture.start()
+
+            self.threads = [
+                threading.Thread(target=self.process_stt, name="STT_Worker"),
+                threading.Thread(target=self.process_mt, name="MT_Worker"),
+                threading.Thread(target=self.process_tts, name="TTS_Worker"),
+                threading.Thread(target=self.process_output, name="Output_Worker"),
+            ]
+
+            for t in self.threads:
+                t.start()
+
         logger.info("System is LIVE! Speak into your microphone.")
         self._emit("status", msg="started")
 
     def stop(self):
-        self.stop_event.set()
-        self.capture.stop()
-        for t in self.threads:
-            t.join()
+        lock = getattr(self, "_lifecycle_lock", None) or contextlib.nullcontext()
+        with lock:
+            self.stop_event.set()
+            threads = list(self.threads)
+            self.threads = []
+
+        try:
+            self.capture.stop()
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"Capture stop error: {e}")
+
+        current = threading.current_thread()
+        for t in threads:
+            if t is not current:
+                t.join()
+
+        _drain_queue(getattr(self.capture, "audio_queue", None))
+        _drain_queue(self.text_queue)
+        _drain_queue(self.translation_queue)
+        _drain_queue(self.audio_output_queue)
+
+        reset_stt = getattr(self.stt, "reset", None)
+        if callable(reset_stt):
+            reset_stt()
+
         logger.info("Pipeline Stopped.")
         self._emit("status", msg="stopped")
 
@@ -116,12 +180,14 @@ class LiveTranslator:
         while not self.stop_event.is_set():
             try:
                 chunk = self.capture.audio_queue.get(timeout=0.5)
+                if chunk is None:
+                    continue
                 if chunk.is_speech:
                     self.stt.process_chunk(chunk)
                     print(".", end="", flush=True)
                 if chunk.is_final:
                     result = self.stt.finalize()
-                    if result and result.text:
+                    if result and isinstance(result.text, str) and result.text.strip():
                         self.text_queue.put(PipelineMessage(result.text, is_final=True))
                         print(f"\n[You]: {result.text}")
                         self._emit("stt_final", text=result.text)
@@ -135,10 +201,12 @@ class LiveTranslator:
         while not self.stop_event.is_set():
             try:
                 msg = self.text_queue.get(timeout=0.5)
-                if msg.is_final:
+                if msg.is_final and isinstance(msg.data, str) and msg.data.strip():
                     result = self.mt.translate_text(msg.data, is_final=True)
-                    if result and result.text:
-                        self.translation_queue.put(PipelineMessage(result.text, is_final=True))
+                    if result and isinstance(result.text, str) and result.text.strip():
+                        self.translation_queue.put(
+                            PipelineMessage(result.text, is_final=True)
+                        )
                         print(f"[Trans]: {result.text}")
                         self._emit("mt_final", text=result.text)
             except queue.Empty:
@@ -151,12 +219,18 @@ class LiveTranslator:
         while not self.stop_event.is_set():
             try:
                 msg = self.translation_queue.get(timeout=0.5)
-                if msg.data:
+                if isinstance(msg.data, str) and msg.data.strip():
                     audio_data = self.tts.synthesize(msg.data)
-                    if len(audio_data) > 0:
-                        sample_rate = self.tts.get_sample_rate() or 16000
-                        self.audio_output_queue.put(PipelineMessage(audio_data, is_final=True))
-                        self._emit("tts_ready", text=msg.data, duration=len(audio_data) / sample_rate)
+                    if audio_data is not None and len(audio_data) > 0:
+                        sample_rate = self._get_sample_rate()
+                        self.audio_output_queue.put(
+                            PipelineMessage(audio_data, is_final=True)
+                        )
+                        self._emit(
+                            "tts_ready",
+                            text=msg.data,
+                            duration=len(audio_data) / sample_rate,
+                        )
             except queue.Empty:
                 continue
             except Exception as e:  # noqa: BLE001
@@ -167,23 +241,31 @@ class LiveTranslator:
         while not self.stop_event.is_set():
             try:
                 msg = self.audio_output_queue.get(timeout=0.5)
-                if msg.data is not None and len(msg.data) > 0:
+                if msg.data is not None:
                     try:
-                        audio = msg.data.astype(np.float32)
-                        sample_rate = self.tts.get_sample_rate() or 16000
+                        audio = np.asarray(msg.data, dtype=np.float32).reshape(-1)
+                        if audio.size == 0:
+                            continue
+                        if not np.all(np.isfinite(audio)):
+                            audio = np.nan_to_num(
+                                audio, nan=0.0, posinf=0.0, neginf=0.0
+                            ).astype(np.float32, copy=False)
+                        sample_rate = self._get_sample_rate()
 
-                        # Calculate duration and pad tiny clips to avoid driver hiccups
-                        duration = len(audio) / sample_rate
-                        if duration < 0.25:
-                            padding = np.zeros(int(sample_rate * 0.25), dtype=np.float32)
+                        # Pad tiny clips up to 0.25s to avoid driver hiccups
+                        min_samples = int(sample_rate * 0.25)
+                        if len(audio) < min_samples:
+                            padding = np.zeros(
+                                min_samples - len(audio), dtype=np.float32
+                            )
                             audio = np.concatenate((audio, padding))
-                            duration = len(audio) / sample_rate
+                        duration = len(audio) / sample_rate
 
                         # Non-blocking playback with a capped wait to avoid hangs
                         sd.play(audio, samplerate=sample_rate, blocking=False)
                         self._emit("playback_start", duration=duration)
 
-                        # Wait in short intervals so we can bail out if stop_event is set
+                        # Wait briefly so stop_event can interrupt playback promptly
                         max_wait = min(duration + 0.5, 6.0)  # never wait more than 6s
                         waited = 0.0
                         step = 0.05
@@ -191,12 +273,12 @@ class LiveTranslator:
                             time.sleep(step)
                             waited += step
 
-                        sd.stop()
+                        self._safe_stop_playback()
                         self._emit("playback_end")
 
                     except Exception as e:  # noqa: BLE001
                         logger.error(f"Playback Error: {e}")
-                        sd.stop()
+                        self._safe_stop_playback()
                         time.sleep(0.1)
                         self._emit("error", stage="playback", detail=str(e))
             except queue.Empty:
